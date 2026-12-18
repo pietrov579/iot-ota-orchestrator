@@ -1,8 +1,30 @@
 use chrono::Utc;
 use rumqttc::{AsyncClient, Event, Incoming, MqttOptions, QoS};
 use sqlx::{PgPool, Row, postgres::PgPoolOptions};
+use std::collections::HashMap;
 use std::env;
-use std::time::Duration;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+use tokio::sync::Semaphore;
+
+#[derive(Clone)]
+struct AutoUpdateConfig {
+    enabled: bool,
+    cooldown_secs: u64,
+    courtesy_delay_secs: i32,
+    cooldowns: Arc<Mutex<HashMap<String, Instant>>>,
+    publish_limiter: Arc<Semaphore>,
+}
+
+fn parse_semver(v: &str) -> (u32, u32, u32) {
+    let clean = v.trim().trim_start_matches(|c| c == 'v' || c == 'V');
+    let mut parts = clean.split('.').map(|p| p.parse::<u32>().unwrap_or(0));
+    (
+        parts.next().unwrap_or(0),
+        parts.next().unwrap_or(0),
+        parts.next().unwrap_or(0),
+    )
+}
 
 #[derive(Debug, Clone)]
 struct RunningCampaign {
@@ -50,6 +72,27 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .ok()
         .and_then(|v| v.parse().ok())
         .unwrap_or(5);
+    let auto_update_on_connect: bool = env::var("OTA_AUTO_UPDATE_ON_CONNECT")
+        .ok()
+        .map(|v| !matches!(v.trim().to_lowercase().as_str(), "0" | "false" | "no" | "off"))
+        .unwrap_or(true);
+    let auto_update_cooldown_secs: u64 = env::var("OTA_AUTO_UPDATE_COOLDOWN_SECS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(300);
+    let auto_update_max_concurrent: usize = env::var("OTA_AUTO_UPDATE_MAX_CONCURRENT")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(50)
+        .max(1);
+
+    let auto_update_cfg = AutoUpdateConfig {
+        enabled: auto_update_on_connect,
+        cooldown_secs: auto_update_cooldown_secs,
+        courtesy_delay_secs: connect_courtesy_delay_secs,
+        cooldowns: Arc::new(Mutex::new(HashMap::new())),
+        publish_limiter: Arc::new(Semaphore::new(auto_update_max_concurrent)),
+    };
 
     let pool = PgPoolOptions::new()
         .max_connections(15)
@@ -65,8 +108,15 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let (mqtt_client, mut eventloop) = AsyncClient::new(mqtt_opts, 1024);
 
     println!(
-        "🚀 iot_ota_orchestrator started (id={}, mqtt={}:{}, dispatch={}ms, cap={}/s)",
-        instance_id, mqtt_host, mqtt_port, dispatch_interval_ms, max_publish_per_sec
+        "🚀 iot_ota_orchestrator started (id={}, mqtt={}:{}, dispatch={}ms, cap={}/s, auto_update_on_connect={}, cooldown={}s, delay={}s)",
+        instance_id,
+        mqtt_host,
+        mqtt_port,
+        dispatch_interval_ms,
+        max_publish_per_sec,
+        auto_update_cfg.enabled,
+        auto_update_cfg.cooldown_secs,
+        auto_update_cfg.courtesy_delay_secs
     );
 
     // 1. Spawn Dispatcher Loop (Priority + Fast Lane + SKIP LOCKED)
@@ -129,14 +179,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     });
                 } else if topic.starts_with("$SYS/brokers/") && topic.ends_with("/connected") {
                     let pool_c = pool.clone();
+                    let mqtt_c = mqtt_client.clone();
+                    let auto_c = auto_update_cfg.clone();
                     tokio::spawn(async move {
-                        handle_emqx_client_connected(
-                            &pool_c,
-                            &topic,
-                            &payload,
-                            connect_courtesy_delay_secs,
-                        )
-                        .await;
+                        handle_emqx_client_connected(&pool_c, &mqtt_c, &topic, &payload, &auto_c)
+                            .await;
                     });
                 }
             }
@@ -348,10 +395,12 @@ async fn claim_pending_jobs(
 
 async fn handle_emqx_client_connected(
     pool: &PgPool,
+    mqtt: &AsyncClient,
     topic: &str,
     payload: &str,
-    courtesy_delay_secs: i32,
+    auto_cfg: &AutoUpdateConfig,
 ) {
+    let courtesy_delay_secs = auto_cfg.courtesy_delay_secs;
     // Topic: $SYS/brokers/<node>/clients/<clientid>/connected
     let json_val = serde_json::from_str::<serde_json::Value>(payload).ok();
     let mac_candidate = json_val
@@ -428,8 +477,10 @@ async fn handle_emqx_client_connected(
     .execute(pool)
     .await;
 
+    let mut handled_by_campaign = false;
     if let Ok(res) = boosted {
         if res.rows_affected() > 0 {
+            handled_by_campaign = true;
             println!(
                 "[CONNECT] {} connected -> boosted {} pending OTA job(s) to Fast Lane (priority=100)",
                 mac_lower,
@@ -472,6 +523,7 @@ async fn handle_emqx_client_connected(
 
         if let Ok(res) = enrolled {
             if res.rows_affected() > 0 {
+                handled_by_campaign = true;
                 println!(
                     "[CONNECT] {} auto-enrolled into {} running campaign(s) at Fast Lane (priority=100)",
                     mac_lower,
@@ -480,6 +532,112 @@ async fn handle_emqx_client_connected(
             }
         }
     }
+
+    // 3. Always-on Auto-Update on Connect (sends 'u' when a newer active firmware release exists)
+    if !auto_cfg.enabled || handled_by_campaign {
+        return;
+    }
+
+    // Skip if device already has an active in-flight campaign job
+    let has_in_flight: bool = sqlx::query_scalar(
+        r#"
+        SELECT EXISTS (
+            SELECT 1 FROM ota_jobs
+            WHERE device_id = $1 AND status IN ('dispatched', 'downloading')
+        )
+        "#,
+    )
+    .bind(device_id)
+    .fetch_one(pool)
+    .await
+    .unwrap_or(false);
+
+    if has_in_flight {
+        return;
+    }
+
+    let Some(dtype_id) = device_type_id else {
+        println!("[AUTO_OTA] {} skipped: device has no type_id", mac_lower);
+        return;
+    };
+
+    let active_release_version: Option<String> = sqlx::query_scalar(
+        r#"
+        SELECT version
+        FROM firmware_releases
+        WHERE device_type_id = $1 AND is_active = TRUE
+        ORDER BY created_at DESC
+        LIMIT 1
+        "#,
+    )
+    .bind(dtype_id)
+    .fetch_optional(pool)
+    .await
+    .ok()
+    .flatten();
+
+    let Some(target_ver) = active_release_version else {
+        return;
+    };
+
+    if let Some(ref current_fw) = fw_version {
+        let trimmed = current_fw.trim();
+        if !trimmed.is_empty() && parse_semver(trimmed) >= parse_semver(&target_ver) {
+            return;
+        }
+    }
+
+    // Per-MAC cooldown check to prevent update storms on reconnect / reboot loops
+    {
+        let mut map = auto_cfg.cooldowns.lock().unwrap_or_else(|e| e.into_inner());
+        let cooldown = Duration::from_secs(auto_cfg.cooldown_secs);
+        if let Some(last_sent) = map.get(&mac_lower) {
+            if last_sent.elapsed() < cooldown {
+                return;
+            }
+        }
+        if map.len() > 10_000 {
+            map.retain(|_, ts| ts.elapsed() < cooldown);
+        }
+        map.insert(mac_lower.clone(), Instant::now());
+    }
+
+    let delay_secs = courtesy_delay_secs.max(0) as u64;
+    let mqtt_c = mqtt.clone();
+    let limiter = auto_cfg.publish_limiter.clone();
+    let cooldowns = auto_cfg.cooldowns.clone();
+    let mac_task = mac_lower.clone();
+    let fw_display = fw_version.unwrap_or_else(|| "unknown".to_string());
+
+    tokio::spawn(async move {
+        if delay_secs > 0 {
+            tokio::time::sleep(Duration::from_secs(delay_secs)).await;
+        }
+        let Ok(_permit) = limiter.acquire_owned().await else {
+            return;
+        };
+        let cmd_topic = format!("h/{}/cmd", mac_task);
+        match mqtt_c
+            .publish(&cmd_topic, QoS::AtLeastOnce, false, b"u".as_slice())
+            .await
+        {
+            Ok(_) => {
+                println!(
+                    "[AUTO_OTA] {} (type={}, fw={} -> v{}) sent 'u' to {}",
+                    mac_task, dtype_id, fw_display, target_ver, cmd_topic
+                );
+            }
+            Err(e) => {
+                eprintln!(
+                    "[AUTO_OTA] Failed publishing 'u' to {}: {:?}",
+                    cmd_topic, e
+                );
+                if let Ok(mut map) = cooldowns.lock() {
+                    map.remove(&mac_task);
+                }
+            }
+        }
+    });
 }
 
 async fn handle_device_ota_log(pool: &PgPool, topic: &str, payload: &str) {
@@ -529,22 +687,52 @@ async fn handle_device_ota_log(pool: &PgPool, topic: &str, payload: &str) {
         .await
         .unwrap_or_default();
 
-        for row in updated {
-            let device_id: i32 = row.get("device_id");
-            let target_ver: String = row.get("target_version");
-            let campaign_id: i32 = row.get("campaign_id");
-            let _ = sqlx::query(
-                "UPDATE devices SET fw_version = $2, updated_at = CURRENT_TIMESTAMP WHERE id = $1",
+        if updated.is_empty() {
+            // Device verified an Auto-OTA update outside of an explicit campaign: sync devices.fw_version
+            let synced: Option<String> = sqlx::query_scalar(
+                r#"
+                UPDATE devices d
+                SET fw_version = latest.version,
+                    updated_at = CURRENT_TIMESTAMP
+                FROM (
+                    SELECT DISTINCT ON (device_type_id) device_type_id, version
+                    FROM firmware_releases
+                    WHERE is_active = TRUE
+                    ORDER BY device_type_id, created_at DESC
+                ) latest
+                WHERE LOWER(d.mac_address) = $1
+                  AND d.deleted_at IS NULL
+                  AND d.type_id = latest.device_type_id
+                RETURNING latest.version
+                "#,
             )
-            .bind(device_id)
-            .bind(&target_ver)
-            .execute(pool)
-            .await;
+            .bind(&mac_lower)
+            .fetch_optional(pool)
+            .await
+            .ok()
+            .flatten();
 
-            println!(
-                "[OTA_OK] {} succeeded campaign #{} (fw={})",
-                mac_lower, campaign_id, target_ver
-            );
+            if let Some(ver) = synced {
+                println!("[AUTO_OTA_OK] {} verified firmware (fw={})", mac_lower, ver);
+            }
+        } else {
+            for row in updated {
+                let device_id: i32 = row.get("device_id");
+                let target_ver: String = row.get("target_version");
+                let campaign_id: i32 = row.get("campaign_id");
+                let _ = sqlx::query(
+                    "UPDATE devices SET fw_version = $2, updated_at = CURRENT_TIMESTAMP WHERE id = $1",
+                )
+                .bind(device_id)
+                .bind(&target_ver)
+                .execute(pool)
+                .await;
+
+                println!(
+                    "[OTA_OK] {} succeeded campaign #{} (fw={})",
+                    mac_lower, campaign_id, target_ver
+                );
+            }
         }
     } else if msg.contains("rollback triggered") {
         let _ = sqlx::query(
