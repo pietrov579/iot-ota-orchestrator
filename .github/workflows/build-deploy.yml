@@ -38,7 +38,7 @@ jobs:
   deploy:
     if: github.event_name != 'pull_request'
     runs-on: ubuntu-latest
-    concurrency: deploy-${{ github.repository }}
+    concurrency: deploy-${{ github.repository }}-${{ matrix.image }}
     strategy:
       matrix:
         include:
