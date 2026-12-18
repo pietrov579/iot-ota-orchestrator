@@ -1,0 +1,89 @@
+name: build-deploy
+
+on:
+  pull_request:
+  push:
+    branches: [production]
+  workflow_dispatch:
+
+permissions:
+  id-token: write
+  contents: read
+
+env:
+  ACR: criotprod01
+  RG: rg-iot-prod-spc
+
+jobs:
+  build:
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        include:
+          - image: iot-ota-orchestrator
+            app: ca-ota
+            dockerfile: Dockerfile
+            clean_restart: false
+    steps:
+      - uses: actions/checkout@v6
+      - uses: docker/setup-buildx-action@v3
+      - uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: ${{ matrix.dockerfile }}
+          push: false
+          cache-from: type=gha,scope=${{ matrix.image }}
+
+  deploy:
+    if: github.event_name != 'pull_request'
+    runs-on: ubuntu-latest
+    concurrency: deploy-${{ github.repository }}
+    strategy:
+      matrix:
+        include:
+          - image: iot-ota-orchestrator
+            app: ca-ota
+            dockerfile: Dockerfile
+            clean_restart: false
+    steps:
+      - uses: actions/checkout@v6
+      - uses: azure/login@v2
+        with:
+          client-id: ${{ vars.AZURE_CLIENT_ID }}
+          tenant-id: ${{ vars.AZURE_TENANT_ID }}
+          subscription-id: ${{ vars.AZURE_SUBSCRIPTION_ID }}
+      - run: az acr login -n "$ACR"
+      - uses: docker/setup-buildx-action@v3
+      - uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: ${{ matrix.dockerfile }}
+          push: true
+          tags: ${{ env.ACR }}.azurecr.io/${{ matrix.image }}:${{ github.sha }}
+          cache-from: type=gha,scope=${{ matrix.image }}
+          cache-to: type=gha,mode=max,scope=${{ matrix.image }}
+      - name: Deploy
+        env:
+          APP: ${{ matrix.app }}
+          IMG: ${{ env.ACR }}.azurecr.io/${{ matrix.image }}:${{ github.sha }}
+          CLEAN_RESTART: ${{ matrix.clean_restart }}
+        run: |
+          set -euo pipefail
+          az extension add -n containerapp --upgrade -y --only-show-errors
+          az containerapp update -g "$RG" -n "$APP" --image "$IMG" -o none
+          REV=$(az containerapp show -g "$RG" -n "$APP" --query properties.latestRevisionName -o tsv)
+          if [ "$CLEAN_RESTART" = true ]; then
+            for _ in $(seq 30); do
+              n=$(az containerapp revision list -g "$RG" -n "$APP" --all --query "length([?properties.active])" -o tsv)
+              [ "$n" = 1 ] && break; sleep 10
+            done
+            az containerapp revision deactivate -g "$RG" -n "$APP" --revision "$REV" -o none
+            sleep 20
+            az containerapp revision activate -g "$RG" -n "$APP" --revision "$REV" -o none
+          fi
+          for _ in $(seq 30); do
+            h=$(az containerapp revision show -g "$RG" -n "$APP" --revision "$REV" --query properties.healthState -o tsv)
+            echo "$REV: $h"; [ "$h" = Healthy ] && exit 0; sleep 10
+          done
+          echo "::error::$REV not healthy"; exit 1
